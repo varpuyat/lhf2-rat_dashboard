@@ -1,0 +1,524 @@
+# =============================================================================
+# rat_core.R — data loading, LGU resolution and scoring for the RAT summary app
+#
+# LGU resolution follows RAT_Processing_fixed.Rmd so every respondent lands in
+# the same LGU as in the pipeline. Scoring follows the LGU-facing report
+# convention used for the Naga City report (12 Nov 2026):
+#   * simple averages of 0-3 ratings; "Don't know" / "N/A" / blank never count
+#     as zero, they are left out;
+#   * a respondent with no rating at all (all DK/NA) is left out of averages;
+#   * every item counts equally in a section average;
+#   * respondents are reported only in two groups (Health / other offices).
+# The pipeline's involvement-weighted scores are NOT used here on purpose:
+# LGU readers need numbers they can recompute from the answer counts.
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(readxl)
+  library(stringdist)
+})
+
+# ---- Configuration -----------------------------------------------------------
+
+rat_config <- list(
+  responses_sheet = "Form Responses 1",
+  psgc_sheet      = "PSGC",
+
+  # Path to the pipeline Rmd. If found, its override tables are used so the
+  # app and the pipeline never drift apart. Falls back to R/lgu_overrides.R.
+  overrides_rmd_path = "RAT_Processing_fixed.Rmd",
+
+  # Same switches as the pipeline
+  require_manual_match          = TRUE,
+  hospital_to_province_fallback = TRUE,
+  province_office_fallback      = TRUE,
+  hospital_offices      = c("Hospital Finance", "Chief of Hospital"),
+  hospital_name_pattern = "(?i)\\bhospital\\b|\\bdistrict hosp|\\bprovincial hosp|\\bmunicipal hosp|\\b[ms]dh\\b|\\bdh\\b",
+
+  # DIFFERS FROM THE PIPELINE (deliberate): the pipeline routes every
+  # hospital-office respondent to the reported province. For HUCs and ICCs the
+  # hospital is part of the city-wide system (the Naga City report counts the
+  # hospital-finance respondent under Naga City), so a respondent whose LGU
+  # name was manually matched to an HUC/ICC stays with that city.
+  keep_hospital_in_city_system = TRUE,
+
+  # Respondent groups shown to LGUs (fixed "Respondent Office" values)
+  health_offices = c("Health", "Chief of Hospital", "Hospital Finance", "SHF Focal"),
+  group_overrides_path = file.path("data", "respondent_group_overrides.csv"),
+
+  # Minimum respondents in EACH group before the group comparison is shown
+  # (protects identities and avoids one person driving a "gap").
+  min_group_n = 3,
+  # Minimum usable respondents before a summary is produced at all
+  min_lgu_n   = 2,
+  # Share of DK answers on an item that earns a mention
+  dk_flag_share = 0.20,
+  # Group gap (points) worth mentioning
+  gap_flag = 0.75,
+
+  # Shown in the "Want more detail?" box on every summary. Edit the contact.
+  report_request_text = paste0(
+    "<b>Want more detail?</b> Ask the LHF2 team for the full report: results for ",
+    "every question, how offices differ, and which records to check. ",
+    "Contact: <i>v.puyat@gmail.com</i>")
+)
+
+items_A <- paste0("A", 1:5)
+items_B <- paste0("B", 1:11)
+items_C <- paste0("C", 1:3)
+all_items <- c(items_A, items_B, items_C)
+
+section_names <- c(
+  A = "Revenue mobilization and management",
+  B = "Absorptive capacity (planning, budgeting, spending)",
+  C = "Special Health Fund"
+)
+
+item_short <- c(
+  A1  = "Locally-sourced revenues stable or improving",
+  A2  = "Health budget planning uses a combined view of funds",
+  A3  = "Revenue measures & collection consistently implemented",
+  A4  = "Funds available for new or expanded health services",
+  A5  = "LGU actively seeks external funding",
+  B1  = "Roles & staff capacity support planning and budgeting",
+  B2  = "Health, budget and finance offices coordinate regularly",
+  B3  = "Leadership & governance bodies oversee health financing",
+  B4  = "Health spending can be tracked across fund sources",
+  B5  = "Health priorities reflected in plans and approved budget",
+  B6  = "Health budget prepared and approved on time",
+  B7  = "Health budget spent as planned within the year",
+  B8  = "Procurement planned and completed on time",
+  B9  = "Financial records reconciled across offices",
+  B10 = "COA findings addressed and do not recur",
+  B11 = "Financial & performance data used in decisions",
+  C1  = "SHF established and operational",
+  C2  = "Local Health Board actively oversees the SHF",
+  C3  = "SHF used for planned programs on schedule"
+)
+
+# Answer text for each rating (from the questionnaire), used in the guide and
+# the item table so readers see what a "1" on B8 actually meant.
+item_anchors <- list(
+  A1 = c("—", "Revenues are unstable with no clear direction.", "Revenues are improving due to some actions.", "Revenues show sustained and deliberate growth."),
+  A2 = c("Planning uses only one funding source.", "Other funds are known but not used in planning.", "Most funding sources are considered together.", "All major funding sources are combined into one planning view as a routine practice."),
+  A3 = c("Revenue measures are weak and collection systems are poor.", "Revenue measures are applied reactively and cover only some sources.", "Revenue measures and collection systems are applied consistently across the main sources.", "Revenue generation is strategic, with systems regularly reviewed and improved."),
+  A4 = c("No funds available beyond fixed costs.", "Very limited funds for new programs; depends on external support.", "LGU can support new or expanded services.", "LGU can fund major expansions and new initiatives."),
+  A5 = c("No effort to access external funding.", "Efforts are occasional and reactive.", "LGU regularly applies for external funding.", "Systematic and sustained approach to securing external funds."),
+  B1 = c("Roles are unclear or contested; staff lack technical knowledge.", "Roles partially defined but inconsistently applied between offices.", "Staff can perform assigned roles with minimal gaps.", "Roles and capacity are institutionalized and sustained."),
+  B2 = c("Offices operate independently, with no coordination.", "Coordination is triggered only by specific issues and depends on individuals.", "Offices coordinate regularly with scheduled meetings and follow-up.", "Coordination is institutionalized; issues are addressed early and jointly."),
+  B3 = c("—", "Leadership engages only on problems or external requirements.", "Leadership regularly reviews health plans, budgets and performance.", "Strong oversight, with decisions tracked and followed up."),
+  B4 = c("Health spending cannot be identified beyond basic budget lines.", "Some coding exists but is applied inconsistently.", "Spending can be tracked across programs and sources with generally consistent coding.", "Fully trackable across programs and sources; reports readily generated."),
+  B5 = c("Health plans are not linked to development plans or budgets.", "Plans are referenced but not translated into allocations.", "Most health priorities are reflected in plans and the approved budget.", "Priorities are consistently linked, with documented alignment."),
+  B6 = c("Budget is consistently delayed; implementation starts late.", "Often delayed but approved within the first quarter.", "Usually approved on time; implementation starts as scheduled.", "Consistently on time across years."),
+  B7 = c("Utilization below 70%.", "Utilization 70–80%.", "Utilization 81–90%.", "Utilization consistently above 90%."),
+  B8 = c("Poorly timed, with frequent stockouts.", "Significant delays, with occasional stockouts.", "Generally within planned timelines, rare stockouts.", "Consistently timely, no major stockouts."),
+  B9 = c("Not reliably reconciled; persistent discrepancies.", "Occasional or event-driven; frequent delays resolving discrepancies.", "Regular (usually monthly); discrepancies promptly resolved.", "Systematic, with clear protocols and accessible data."),
+  B10 = c("Findings persist with little or no corrective action.", "Some findings addressed; recurrence is common.", "Most findings addressed and generally do not recur.", "Resolved at the root cause; sustained reduction in recurrence."),
+  B11 = c("Data produced but not used.", "Used occasionally, mainly in response to issues.", "Reviewed annually and informs planning and budgeting.", "Used regularly in mid-year and annual reviews to guide decisions."),
+  C1 = c("SHF is not established.", "SHF exists but is not functional.", "SHF is functional but inconsistently implemented.", "SHF is fully operational and institutionalized."),
+  C2 = c("LHB has no meaningful involvement beyond signing documents.", "LHB is only occasionally informed; no regular review.", "LHB regularly reviews SHF plans and utilization.", "SHF oversight is a consistent LHB function with regular decisions."),
+  C3 = c("SHF largely unused or spent late.", "Partially used; spending uneven and often off-plan.", "Mostly used as planned, with appropriate timing.", "Fully and consistently used as planned throughout the year.")
+)
+
+# ---- Small helpers (same behaviour as the pipeline) --------------------------
+
+parse_score <- function(x) {
+  x <- trimws(as.character(x))
+  num <- suppressWarnings(as.integer(sub("^\\s*([0-9]+).*$", "\\1", x)))
+  num[!grepl("^\\s*[0-9]", x)] <- NA_integer_
+  num[x == "" | is.na(x)] <- NA_integer_
+  num
+}
+
+classify_response <- function(x) {
+  x <- trimws(as.character(x))
+  dplyr::case_when(
+    is.na(x) | x == ""                                   ~ "blank",
+    grepl("^\\s*[0-9]", x)                               ~ "scored",
+    grepl("^N/?A|Not Applicable", x, ignore.case = TRUE) ~ "NA",
+    grepl("^DK|Don.t Know", x, ignore.case = TRUE)       ~ "DK",
+    TRUE                                                 ~ "other"
+  )
+}
+
+normalize_name <- function(x) {
+  x <- iconv(as.character(x), to = "ASCII//TRANSLIT")
+  x <- toupper(x)
+  x <- gsub("[^A-Z0-9 ]", " ", x)
+  drop <- c("PROVINCIAL GOVERNMENT OF","CITY GOVERNMENT OF","MUNICIPAL GOVERNMENT OF",
+            "PROVINCE OF","MUNICIPALITY OF","CITY OF","GOVERNMENT OF",
+            "PROVINCE","MUNICIPALITY","CITY","LGU","DE BASILAN")
+  for (d in drop) x <- gsub(paste0("\\b", d, "\\b"), " ", x)
+  trimws(gsub("\\s+", " ", x))
+}
+
+lgu_type_to_level <- c(
+  "PROVINCE" = "Prov", "MUNICIPALITY" = "Mun", "CITY" = "City",
+  "COMPONENT CITY" = "City", "INDEPENDENT COMPONENT CITY" = "City", "ICC" = "City",
+  "HIGHLY URBANIZED CITY" = "City", "HUC" = "City"
+)
+type_to_level <- function(t) {
+  key <- toupper(trimws(as.character(t)))
+  lvl <- unname(lgu_type_to_level[key])
+  miss <- is.na(lvl)
+  if (any(miss)) {
+    lvl[miss] <- dplyr::case_when(
+      grepl("PROVINCE", key[miss])                  ~ "Prov",
+      grepl("CITY|\\bHUC\\b|\\bICC\\b", key[miss])  ~ "City",
+      grepl("MUNICIPAL", key[miss])                 ~ "Mun",
+      TRUE                                          ~ NA_character_)
+  }
+  lvl
+}
+
+zero_pad10 <- function(x) {
+  x <- trimws(as.character(x))
+  short <- !is.na(x) & x != "" & nchar(x) < 10
+  x[short] <- paste0(strrep("0", 10 - nchar(x[short])), x[short])
+  x[x == ""] <- NA_character_
+  x
+}
+
+coerce_timestamp <- function(x) {
+  if (inherits(x, "POSIXct")) return(x)
+  if (is.numeric(x)) return(as.POSIXct(x * 86400, origin = "1899-12-30", tz = "UTC"))
+  # Text timestamps (e.g. from the Google Sheet, "11/12/2026 14:02:06") are
+  # Manila wall-clock times. They are labelled UTC, exactly as readxl labels
+  # the same cells, so both sources produce identical keys.
+  x <- trimws(as.character(x))
+  out <- as.POSIXct(x, format = "%m/%d/%Y %H:%M:%S", tz = "UTC")
+  miss <- is.na(out) & !is.na(x)
+  if (any(miss)) out[miss] <- as.POSIXct(x[miss], format = "%Y-%m-%d %H:%M:%S", tz = "UTC")
+  miss <- is.na(out) & !is.na(x)
+  if (any(miss)) out[miss] <- as.POSIXct(x[miss], format = "%m/%d/%Y", tz = "UTC")
+  out
+}
+
+`%||%` <- function(a, b) if (is.null(a)) b else a
+
+#' Drop columns that identify a person or hold free text, as soon as data is
+#' read. Nothing downstream needs them, and they must never reach a hosted app.
+deidentify <- function(raw) {
+  drop <- grepl("^(Respondent Name|Respondent Designation|Email|Please explain|Anything else|Feedback on this instrument|Notes on involvement|Column [0-9]+)",
+                trimws(names(raw)), ignore.case = TRUE)
+  raw[, !drop, drop = FALSE]
+}
+
+# ---- Overrides: read from the pipeline Rmd when available --------------------
+
+load_overrides <- function(rmd_path = rat_config$overrides_rmd_path,
+                           fallback = file.path("R", "lgu_overrides.R")) {
+  env <- new.env()
+  from_rmd <- FALSE
+  if (!is.null(rmd_path) && file.exists(rmd_path)) {
+    src <- readLines(rmd_path, warn = FALSE, encoding = "UTF-8")
+    s1 <- grep("^manual_overrides <- c\\(", src)
+    s2 <- grep("^manual_overrides_typed <- tibble::tribble\\(", src)
+    if (length(s1) == 1 && length(s2) == 1) {
+      e2 <- s2 - 1 + which(grepl("^\\)\\s*$", src[s2:length(src)]))[1]
+      ok <- tryCatch({
+        eval(parse(text = src[s1:(s2 - 1)]), envir = env)
+        eval(parse(text = src[s2:e2]), envir = env)
+        TRUE
+      }, error = function(e) FALSE)
+      from_rmd <- ok
+    }
+  }
+  if (!from_rmd) sys.source(fallback, envir = env)
+  list(manual = env$manual_overrides, typed = env$manual_overrides_typed,
+       source = if (from_rmd) rmd_path else fallback)
+}
+
+# ---- PSGC --------------------------------------------------------------------
+
+load_psgc <- function(psgc_path, sheet = rat_config$psgc_sheet,
+                      cache = file.path("data", "psgc_lookup.rds")) {
+  # The small cached lookup is all the app needs; on a hosted server only the
+  # .rds is deployed, not the 3 MB workbook.
+  if (file.exists(cache) && (!file.exists(psgc_path) || file.mtime(cache) >= file.mtime(psgc_path)))
+    return(readRDS(cache))
+  if (!file.exists(psgc_path)) stop("PSGC datafile not found: ", psgc_path)
+  psgc <- suppressMessages(read_excel(psgc_path, sheet = sheet, col_types = "text"))
+  names(psgc)[1:4] <- c("psgc10", "psgc_name", "corr_code", "geo_level")
+  cc_idx <- which(tolower(trimws(names(psgc))) == "city class")
+  if (length(cc_idx) == 1) names(psgc)[cc_idx] <- "city_class" else psgc$city_class <- NA_character_
+  psgc <- psgc %>%
+    filter(geo_level %in% c("Prov", "City", "Mun")) %>%
+    transmute(psgc10 = zero_pad10(psgc10),
+              psgc_name = trimws(psgc_name),       # trailing-space fix (see memory)
+              geo_level,
+              city_class = toupper(trimws(city_class)),
+              norm = normalize_name(psgc_name))
+  saveRDS(psgc, cache)
+  psgc
+}
+
+# ---- Main loader ---------------------------------------------------------------
+
+#' Return one row per respondent with LGU assigned.
+#' `responses` is either a path to the .xlsx export or a data frame already read
+#' (e.g. from the Google Sheet by read_responses() in R/data_source.R).
+load_rat_data <- function(responses, psgc_path, crosswalk_path = NULL,
+                          cfg = rat_config) {
+
+  ov   <- load_overrides(cfg$overrides_rmd_path)
+  psgc <- load_psgc(psgc_path, cfg$psgc_sheet)
+  psgc_level <- setNames(psgc$geo_level, psgc$psgc10)
+  psgc_class <- setNames(psgc$city_class, psgc$psgc10)
+  psgc_names <- setNames(psgc$psgc_name, psgc$psgc10)
+
+  raw <- if (is.data.frame(responses)) responses else
+    deidentify(read_excel(responses, sheet = cfg$responses_sheet, .name_repair = "minimal"))
+  empty <- vapply(raw, function(v) all(is.na(v) | trimws(as.character(v)) == ""), logical(1))
+  raw <- raw[, !empty, drop = FALSE]
+  col_of <- function(nm) {
+    hit <- which(trimws(names(raw)) == nm)
+    if (!length(hit)) stop("Missing expected column in the responses sheet: ", nm)
+    names(raw)[hit[1]]
+  }
+  raw <- raw[!is.na(raw[[col_of("Timestamp")]]), , drop = FALSE]
+
+  item_col <- vapply(all_items, function(it) {
+    hit <- which(grepl(paste0("^", it, "\\b|^", it, "\\."), names(raw)))
+    if (length(hit) != 1) stop("Could not uniquely locate item column: ", it)
+    names(raw)[hit]
+  }, character(1))
+  explain_cols <- grep("^Please explain your answer", names(raw), value = TRUE)
+  other_text_cols <- grep("^Anything else|^Feedback on this instrument|^Notes on involvement",
+                          names(raw), value = TRUE)
+  inv_pat <- c(Planning = "Planning", Authorization = "Authorization",
+               Execution = "Execution", Accountability = "Accountability")
+  inv_col <- vapply(inv_pat, function(p) {
+    hit <- which(grepl("[Ii]nvolvement", names(raw)) & grepl(p, names(raw)))
+    if (length(hit) != 1) NA_character_ else names(raw)[hit]
+  }, character(1))
+
+  resp <- tibble(
+    row_in_sheet = seq_len(nrow(raw)) + 1L,
+    timestamp = coerce_timestamp(raw[[col_of("Timestamp")]]),
+    raw_name  = as.character(raw[[col_of("LGU Name")]]),
+    lgu_type  = as.character(raw[[col_of("LGU Type")]]),
+    province  = as.character(raw[[col_of("Province")]]),
+    office    = trimws(as.character(raw[[col_of("Respondent Office")]]))
+  )
+  for (it in all_items) {
+    resp[[it]] <- parse_score(raw[[item_col[[it]]]])
+    resp[[paste0(it, "_st")]] <- classify_response(raw[[item_col[[it]]]])
+  }
+  for (ph in names(inv_col)) {
+    resp[[paste0("inv_", ph)]] <- if (is.na(inv_col[[ph]])) NA_integer_ else parse_score(raw[[inv_col[[ph]]]])
+  }
+  # Free-text columns are removed by deidentify(); nothing here uses them.
+  resp$n_comments <- 0L
+
+  # --- Province prefix lookup (reported province -> PSGC 5-digit prefix) ----
+  prov_tbl <- psgc %>% filter(geo_level == "Prov") %>%
+    transmute(pn = normalize_name(psgc_name), prefix = substr(psgc10, 1, 5)) %>%
+    filter(pn != "") %>% distinct(pn, .keep_all = TRUE)
+  prov_prefix_lookup <- setNames(prov_tbl$prefix, prov_tbl$pn)
+  reported_prov_prefix <- function(p) unname(prov_prefix_lookup[normalize_name(p)])
+
+  # --- Resolve each distinct (name, type, province) key ----------------------
+  norm_key <- function(x) trimws(gsub("\\s+", " ", as.character(x)))
+  ov_keys  <- norm_key(names(ov$manual))
+  ov_typed_lvl <- vapply(ov$typed$lgu_type, type_to_level, character(1))
+
+  resolve_one <- function(raw_name, lgu_type) {
+    rn <- norm_key(raw_name)
+    if (!is.na(raw_name)) {
+      want <- type_to_level(lgu_type)
+      hit <- ov$typed[norm_key(ov$typed$raw_name) == rn & !is.na(want) & ov_typed_lvl == want, ]
+      if (nrow(hit) == 1) return(c(hit$psgc10[1], "manual", "1"))
+      mi <- match(rn, ov_keys)
+      if (!is.na(mi)) return(c(unname(ov$manual[[mi]]), "manual", "1"))
+    }
+    lvl <- type_to_level(lgu_type)
+    cand <- if (is.na(lvl)) psgc else psgc[psgc$geo_level == lvl, ]
+    if (!nrow(cand)) cand <- psgc
+    d <- stringdist::stringdist(normalize_name(raw_name), cand$norm, method = "jw", p = 0.1)
+    i <- which.min(d)
+    c(cand$psgc10[i], "fuzzy", as.character(round(1 - d[i], 3)))
+  }
+
+  keys <- resp %>% distinct(raw_name, lgu_type, province)
+  res  <- t(mapply(resolve_one, keys$raw_name, keys$lgu_type))
+  keys$psgc10 <- res[, 1]; keys$match_method <- res[, 2]
+  keys$match_score <- as.numeric(res[, 3])
+  keys <- keys %>%
+    mutate(hospital_name = grepl(cfg$hospital_name_pattern, raw_name, perl = TRUE),
+           resolution = case_when(
+             match_method == "manual"                             ~ "scored",
+             hospital_name & cfg$hospital_to_province_fallback    ~ "hospital->province",
+             cfg$require_manual_match                             ~ "QUARANTINED",
+             match_score >= 0.93                                  ~ "scored",
+             TRUE                                                 ~ "QUARANTINED"))
+
+  resp <- resp %>%
+    left_join(keys, by = c("raw_name", "lgu_type", "province")) %>%
+    mutate(psgc10 = ifelse(resolution == "QUARANTINED", NA_character_, psgc10),
+           .rep_prefix = vapply(province, reported_prov_prefix, character(1)),
+           .is_hosp = hospital_name | office %in% cfg$hospital_offices,
+           .in_city_system = match_method == "manual" & !is.na(psgc10) &
+             unname(psgc_class[psgc10]) %in% c("HUC", "ICC"),
+           .hosp_assign = cfg$hospital_to_province_fallback & .is_hosp & !is.na(.rep_prefix) &
+             !(cfg$keep_hospital_in_city_system & .in_city_system),
+           psgc10 = ifelse(.hosp_assign, paste0(.rep_prefix, "00000"), psgc10),
+           resolution = case_when(
+             .hosp_assign                                           ~ "scored",
+             resolution == "hospital->province" & !.hosp_assign     ~ "QUARANTINED",
+             TRUE                                                   ~ resolution),
+           .prov_assign = cfg$province_office_fallback & type_to_level(lgu_type) %in% "Prov" &
+             !is.na(.rep_prefix) & resolution == "QUARANTINED" & !.hosp_assign,
+           psgc10 = ifelse(.prov_assign, paste0(.rep_prefix, "00000"), psgc10),
+           resolution = ifelse(.prov_assign, "scored", resolution),
+           psgc10 = ifelse(resolution == "QUARANTINED", NA_character_, psgc10)) %>%
+    select(-starts_with("."))
+
+  # --- LGU attributes ----------------------------------------------------------
+  prov_name_by_prefix <- psgc %>% filter(geo_level == "Prov") %>%
+    transmute(prefix = substr(psgc10, 1, 5), prov_name = psgc_name) %>%
+    distinct(prefix, .keep_all = TRUE)
+  prov_name_by_prefix <- setNames(prov_name_by_prefix$prov_name, prov_name_by_prefix$prefix)
+
+  resp <- resp %>%
+    mutate(
+      lgu_name   = unname(psgc_names[psgc10]),
+      geo_level  = unname(psgc_level[psgc10]),
+      city_class = unname(psgc_class[psgc10]),
+      parent_province = unname(prov_name_by_prefix[substr(psgc10, 1, 5)]),
+      lgu_kind = case_when(
+        geo_level == "Prov"                       ~ "Province",
+        geo_level == "City" & city_class == "HUC" ~ "Highly urbanized city",
+        geo_level == "City" & city_class == "ICC" ~ "Independent component city",
+        geo_level == "City" & is.na(parent_province) ~ "City (no parent province)",
+        geo_level == "City"                       ~ "Component city",
+        geo_level == "Mun"                        ~ "Municipality",
+        TRUE                                      ~ NA_character_),
+      # RA 11223 s.20: provinces, HUCs and ICCs hold the SHF. Component
+      # cities and municipalities pool into the province's SHF.
+      fund_role = case_when(
+        geo_level == "Prov" | city_class %in% c("HUC", "ICC") ~ "holds",
+        lgu_kind == "City (no parent province)"               ~ "pending",
+        TRUE                                                  ~ "pools"),
+      office = ifelse(is.na(office) | office == "", "(office not stated)", office),
+      group  = ifelse(office %in% cfg$health_offices, "Health", "Other offices"),
+      n_rated = rowSums(!is.na(across(all_of(all_items)))),
+      usable  = n_rated > 0
+    )
+
+  # Team judgment calls: respondents whose office was entered as "Other" (or
+  # left blank) but whose role clearly belongs to one group. Kept in a small
+  # CSV keyed on timestamp + typed LGU name so every call is visible/auditable.
+  if (!is.null(cfg$group_overrides_path) && file.exists(cfg$group_overrides_path)) {
+    go <- read.csv(cfg$group_overrides_path, stringsAsFactors = FALSE)
+    if (nrow(go)) {
+      key_resp <- paste(format(resp$timestamp, "%Y-%m-%d %H:%M:%S", tz = "UTC"), norm_key(resp$raw_name))
+      key_go   <- paste(trimws(go$timestamp), norm_key(go$raw_name))
+      m <- match(key_resp, key_go)
+      resp$group_override <- !is.na(m)
+      resp$group[!is.na(m)] <- go$group[m[!is.na(m)]]
+    }
+  }
+  if (is.null(resp$group_override)) resp$group_override <- FALSE
+
+  crosswalk <- if (!is.null(crosswalk_path) && file.exists(crosswalk_path))
+    read.csv(crosswalk_path, stringsAsFactors = FALSE) else NULL
+
+  lgu_index <- resp %>%
+    filter(!is.na(psgc10)) %>%
+    group_by(psgc10, lgu_name, lgu_kind, parent_province, fund_role) %>%
+    summarise(n_records = n(), n_usable = sum(usable),
+              first = min(timestamp), last = max(timestamp), .groups = "drop") %>%
+    mutate(label = ifelse(lgu_kind == "Province" | is.na(parent_province),
+                          sprintf("%s (%s)", lgu_name, lgu_kind),
+                          sprintf("%s, %s (%s)", lgu_name, parent_province, lgu_kind))) %>%
+    arrange(lgu_name)
+
+  list(resp = resp, lgu_index = lgu_index, crosswalk = crosswalk,
+       n_unresolved = sum(is.na(resp$psgc10)),
+       overrides_source = ov$source,
+       loaded_at = Sys.time(),
+       responses_file = if (is.data.frame(responses)) attr(responses, "source_label") %||% "data frame" else basename(responses))
+}
+
+# ---- Item statistics -----------------------------------------------------------
+
+item_stats <- function(d) {
+  lapply(all_items, function(it) {
+    s  <- d[[it]]; st <- d[[paste0(it, "_st")]]
+    sc <- s[!is.na(s)]
+    tibble(item = it,
+           n = length(sc),
+           mean = if (length(sc)) mean(sc) else NA_real_,
+           n0 = sum(sc == 0), n1 = sum(sc == 1), n2 = sum(sc == 2), n3 = sum(sc == 3),
+           n_dk = sum(st == "DK"), n_na = sum(st == "NA"), n_blank = sum(st %in% c("blank", "other")),
+           min = if (length(sc)) min(sc) else NA_integer_,
+           max = if (length(sc)) max(sc) else NA_integer_)
+  }) %>% bind_rows() %>%
+    mutate(section = substr(item, 1, 1),
+           low  = n0 + n1,
+           spread = max - min,
+           dk_share = n_dk / pmax(n + n_dk, 1))
+}
+
+#' Everything needed for one LGU's summary.
+summarise_lgu <- function(dat, psgc, date_from = NULL, date_to = NULL, cfg = rat_config) {
+  d_all <- dat$resp %>% filter(psgc10 == !!psgc)
+  if (!is.null(date_from)) d_all <- d_all %>% filter(as.Date(timestamp) >= as.Date(date_from))
+  if (!is.null(date_to))   d_all <- d_all %>% filter(as.Date(timestamp) <= as.Date(date_to))
+  info <- dat$lgu_index %>% filter(psgc10 == !!psgc)
+  d <- d_all %>% filter(usable)
+
+  it <- item_stats(d)
+
+  # Section C: for LGUs that pool into the province's SHF, answers describe
+  # the PROVINCE's fund as seen from the LGU (vantage view).
+  c_mode <- switch(info$fund_role[1], holds = "own", pools = "vantage", pending = "pending", "own")
+
+  sec <- it %>% filter(!is.na(mean)) %>% group_by(section) %>%
+    summarise(mean = mean(mean), n_items = n(), .groups = "drop")
+
+  # Groups
+  grp_n <- d %>% count(group)
+  n_h <- sum(grp_n$n[grp_n$group == "Health"]); n_o <- sum(grp_n$n[grp_n$group == "Other offices"])
+  show_groups <- n_h >= cfg$min_group_n && n_o >= cfg$min_group_n
+  grp <- NULL
+  if (show_groups) {
+    gh <- item_stats(d %>% filter(group == "Health")) %>% select(item, h_mean = mean, h_n = n)
+    go <- item_stats(d %>% filter(group == "Other offices")) %>% select(item, o_mean = mean, o_n = n)
+    grp <- gh %>% inner_join(go, by = "item") %>% mutate(gap = h_mean - o_mean)
+  }
+
+  # Everyone else in the workbook (for an optional, unweighted reference)
+  others <- dat$resp %>% filter(usable, !is.na(psgc10), psgc10 != !!psgc)
+  ref <- item_stats(others) %>% select(item, ref_mean = mean, ref_n = n)
+
+  # Involvement in budget stages (moderately/substantially = 3 or 4)
+  inv <- tibble(stage = c("Planning", "Authorization", "Execution", "Accountability")) %>%
+    rowwise() %>%
+    mutate(answered = sum(!is.na(d[[paste0("inv_", stage)]])),
+           involved = sum(d[[paste0("inv_", stage)]] >= 3, na.rm = TRUE)) %>% ungroup()
+
+  # Respondent-level overall averages (for "is one person driving this?")
+  resp_means <- rowMeans(as.matrix(d[, all_items]), na.rm = TRUE)
+  overall <- mean(it$mean, na.rm = TRUE)
+  loo <- if (nrow(d) >= 4) vapply(seq_len(nrow(d)), function(i)
+    mean(item_stats(d[-i, ])$mean, na.rm = TRUE), numeric(1)) else numeric(0)
+
+  list(
+    psgc10 = psgc, info = info, d = d,
+    n_records = nrow(d_all), n_usable = nrow(d), n_excluded = nrow(d_all) - nrow(d),
+    n_health = n_h, n_other = n_o, show_groups = show_groups,
+    items = it, sections = sec, groups = grp, reference = ref,
+    involvement = inv, c_mode = c_mode,
+    n_dk = sum(it$n_dk), n_answers = sum(it$n + it$n_dk + it$n_na + it$n_blank),
+    n_comments = sum(d$n_comments),
+    first = if (nrow(d_all)) min(d_all$timestamp) else NA,
+    last  = if (nrow(d_all)) max(d_all$timestamp) else NA,
+    overall = overall, loo_range = if (length(loo)) range(loo) else c(NA, NA),
+    resp_means = resp_means,
+    enough = nrow(d) >= cfg$min_lgu_n
+  )
+}

@@ -1,0 +1,11 @@
+# Never commit respondent data, keys or access codes
+data/Online Rapid Assessment Tool Responses.xlsx
+data/PSGC1Q2026PublicationDatafile.xlsx
+data/responses_deidentified.rds
+data/gsheet_cache.rds
+data/access_codes.csv
+secrets/
+.Rhistory
+.RData
+.Rproj.user/
+rsconnect/

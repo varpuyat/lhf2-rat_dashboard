@@ -1,0 +1,72 @@
+/* One-page RAT summary — sized for A4 portrait, used both in the app preview
+   and in the downloaded standalone HTML. */
+
+.rat-page {
+  box-sizing: border-box;
+  width: 210mm; min-height: 297mm; height: 297mm;
+  padding: 11mm 12mm 9mm;
+  margin: 0 auto 8mm;
+  background: #fff; color: #1d2329;
+  font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  font-size: 9.4pt; line-height: 1.4;
+  box-shadow: 0 1px 6px rgba(0,0,0,.12);
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.rat-page *, .rat-page *::before, .rat-page *::after { box-sizing: border-box; }
+.rat-page p { margin: 0 0 4px; }
+
+.pg-head { border-bottom: 2px solid #0a6aa6; padding-bottom: 5px; margin-bottom: 6px; }
+.pg-kicker { font-size: 7.4pt; letter-spacing: .06em; text-transform: uppercase; color: #5b6670; }
+.pg-title { font-size: 19pt; font-weight: 700; line-height: 1.15; color: #10283d; }
+.pg-sub { font-size: 9pt; color: #3c4650; white-space: pre-wrap; }
+
+.mirror { background: #f3f6f8; border-left: 3px solid #0a6aa6; padding: 6px 9px; margin-bottom: 7px; font-size: 9pt; }
+
+.tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 4px; }
+.tile { border: 1px solid #dfe3e7; border-radius: 4px; padding: 4px 8px 5px; }
+.tile-muted { background: #fafafa; color: #4f5961; }
+.tile-k { font-size: 7.4pt; color: #5b6670; font-weight: 600; }
+.tile-v { font-size: 16pt; font-weight: 700; line-height: 1.1; }
+.tile-of { font-size: 8pt; font-weight: 400; color: #6a747d; margin-left: 2px; }
+.tile-n { font-size: 7.4pt; color: #4f5961; }
+
+.chart { text-align: center; margin: 0 0 2px; }
+.chart img { width: 100%; max-width: 186mm; display: block; margin: 0 auto; }
+
+.cols { display: grid; grid-template-columns: 1.1fr 1fr; gap: 14px; flex: 1 1 auto; min-height: 0; }
+.h { font-weight: 700; font-size: 10.6pt; color: #10283d; border-bottom: 1px solid #dfe3e7; margin: 2px 0 4px; padding-bottom: 1px; }
+.h2 { margin-top: 7px; }
+.small { font-size: 7.8pt; color: #3c4650; }
+ul.msgs { margin: 0; padding-left: 13px; }
+ul.msgs li { margin-bottom: 6px; font-size: 9.4pt; }
+ol.qs { margin: 0 0 8px; padding-left: 16px; }
+ol.qs li { margin-bottom: 6px; font-size: 9.4pt; }
+.q-id { color: #6a747d; font-size: 8.4pt; }
+.more { background: #f3f6f8; border-radius: 4px; padding: 7px 9px; font-size: 8.6pt; color: #2b3640; }
+
+table.checks { width: 100%; border-collapse: collapse; }
+table.checks td { vertical-align: top; padding: 2px 0 3px; border-bottom: 1px dotted #dfe3e7; font-size: 7.9pt; }
+td.ck-id { width: 30px; font-weight: 700; color: #0a6aa6; }
+.ck-q { font-weight: 600; }
+.ck-src { color: #4f5961; }
+
+.pg-foot { margin-top: 4px; padding-top: 4px; border-top: 1px solid #dfe3e7; font-size: 7.6pt; color: #5b6670;
+  display: flex; justify-content: space-between; gap: 10px; }
+.foot-r { white-space: nowrap; }
+
+/* Companion guide page */
+.guide-grid { column-count: 2; column-gap: 9mm; }
+.g-sec { break-inside: avoid; margin-bottom: 6px; }
+.guide-page p { font-size: 10.6pt; line-height: 1.5; }
+.guide-page .h { font-size: 12pt; margin-top: 6px; }
+.guide-page .g-sec { margin-bottom: 12px; }
+
+/* Standalone download */
+body.standalone { background: #e9ecef; margin: 0; padding: 8mm 0; }
+
+@page { size: A4 portrait; margin: 0; }
+@media print {
+  body.standalone { background: #fff; padding: 0; }
+  .rat-page { box-shadow: none; margin: 0; page-break-after: always; break-after: page; }
+  .rat-page:last-child { page-break-after: auto; break-after: auto; }
+}
