@@ -29,7 +29,7 @@ source("R/data_source.R", encoding = "UTF-8")
 # ---- UI ---------------------------------------------------------------------------
 
 ui <- page_sidebar(
-  title = "Rapid Assessment Tool — LGU summaries",
+  title = "RAT — LGU summaries",
   theme = bs_theme(version = 5, primary = "#0a6aa6",
                    base_font = font_collection("Segoe UI", "Helvetica Neue", "Arial", "sans-serif")),
   tags$head(
@@ -46,6 +46,12 @@ ui <- page_sidebar(
       .sw { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:3px; vertical-align:middle; }
       .status-box { font-size: .82rem; color:#3c4650; }
       .lgu-name { font-weight: 700; font-size: 1.1rem; color:#10283d; }
+      .toolbar { display:flex; gap:8px; padding: 8px 4px 10px; }
+      @media (max-width: 760px) {
+        .preview-wrap { padding: 0; background: #fff; }
+        .bslib-page-title { font-size: 1.15rem; }
+        .card-body { padding: 8px; }
+      }
     ")),
     tags$script(HTML("
       Shiny.addCustomMessageHandler('rat-print', function(html){
@@ -151,9 +157,7 @@ server <- function(input, output, session) {
     if (is.null(user())) return(p("Enter the access code you received from the LHF2 team."))
     common <- tagList(
       dateRangeInput("dates", "Answers submitted between", start = NULL, end = NULL),
-      checkboxInput("guide_page", "Include page 2 (how to read)", TRUE),
-      downloadButton("dl", "Download summary", class = "btn-primary"),
-      actionButton("print", "Print / save as PDF", icon = icon("print"))
+      checkboxInput("guide_page", "Include page 2 (how to read)", TRUE)
     )
     if (!is_team()) {
       info <- dat()$lgu_index %>% filter(psgc10 == user()$psgc10)
@@ -180,7 +184,11 @@ server <- function(input, output, session) {
            actionButton("login", "Open my summary", class = "btn-primary"),
            p(class = "small text-muted mt-2", "Each LGU has its own code. No code? Contact the LHF2 team.")))
     tabs <- list(
-      nav_panel("Summary", div(class = "preview-wrap", uiOutput("preview"))),
+      nav_panel("Summary",
+        div(class = "toolbar",
+            downloadButton("dl", "Download", class = "btn-primary btn-sm"),
+            actionButton("print", "Print / PDF", icon = icon("print"), class = "btn-sm")),
+        div(class = "preview-wrap", uiOutput("preview"))),
       nav_panel("How to read it", div(class = "guide-wrap p-3", uiOutput("guide"))))
     if (is_team()) tabs <- c(tabs, list(
       nav_panel("All answers", div(class = "p-2", uiOutput("items_tbl"))),
@@ -189,6 +197,9 @@ server <- function(input, output, session) {
   })
 
   output$preview <- renderUI(pages())
+  # The sidebar starts folded on phones; keep its inputs (LGU picker, dates)
+  # alive even while hidden, or the summary would never be drawn.
+  outputOptions(output, "side", suspendWhenHidden = FALSE)
 
   output$dl <- downloadHandler(
     filename = function() sprintf("RAT_summary_%s_%s.html",

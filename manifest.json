@@ -2440,7 +2440,7 @@
   },
   "files": {
     "app.R": {
-      "checksum": "56d28cd23f79195c33ca78819b289d36"
+      "checksum": "df868b7db8648f3b793f1cf131d8f269"
     },
     "data/psgc_lookup.rds": {
       "checksum": "90625bf50c605dfd572cdfe23664f0dc"
@@ -2461,13 +2461,13 @@
       "checksum": "26e63647ef30cb741915a629a7b38df6"
     },
     "R/rat_page.R": {
-      "checksum": "dee0b5a5ac717dea07cfa1f68f6e03b6"
+      "checksum": "b590c660804119e0f9a53832ed98f006"
     },
     "R/rat_text.R": {
-      "checksum": "8c8b06973329bc3ebdf799e160a33877"
+      "checksum": "ec55a723e74585310368758a26715276"
     },
     "www/rat_page.css": {
-      "checksum": "c69f3021bb8c758e15094bf515c9793a"
+      "checksum": "c9719da5bc2fa8d7ffb00de58d17eb5d"
     }
   },
   "users": null

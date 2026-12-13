@@ -61,6 +61,41 @@ td.ck-id { width: 30px; font-weight: 700; color: #0a6aa6; }
 .guide-page .h { font-size: 12pt; margin-top: 6px; }
 .guide-page .g-sec { margin-bottom: 12px; }
 
+/* Phone chart hidden on wide screens and in print */
+.chart img.chart-phone, .phone-legend { display: none; }
+
+/* ---- Phone / narrow screens: one column, natural height, bigger text ---- */
+@media screen and (max-width: 760px) {
+  .rat-page { width: 100%; height: auto; min-height: 0; padding: 14px 14px 12px;
+              font-size: 15px; box-shadow: none; margin: 0 0 14px; overflow: visible; }
+  .pg-title { font-size: 26px; }
+  .pg-kicker { font-size: 11px; }
+  .pg-sub { font-size: 14px; white-space: normal; }
+  .mirror { font-size: 14px; }
+  .tiles { grid-template-columns: 1fr; gap: 6px; }
+  .tile { display: grid; grid-template-columns: 1fr auto; align-items: center; padding: 8px 10px; }
+  .tile-k { font-size: 13px; grid-column: 1; }
+  .tile-v { font-size: 24px; grid-column: 2; grid-row: 1 / span 2; text-align: right; }
+  .tile-of { display: block; font-size: 11px; margin: 0; }
+  .tile-n { font-size: 13px; grid-column: 1; }
+  .chart img.chart-wide { display: none; }
+  .phone-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 13px; margin: 10px 2px 4px; text-align: left; }
+  .pl-item { white-space: nowrap; }
+  .pl-sw { display: inline-block; width: 12px; height: 12px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+  .chart img.chart-phone { display: block; width: 100%; max-width: 480px; margin: 4px auto; }
+  .cols { display: block; }
+  .h { font-size: 17px; margin-top: 12px; }
+  ul.msgs li, ol.qs li { font-size: 15px !important; margin-bottom: 9px; }
+  .q-id { font-size: 13px; }
+  .more { font-size: 14px; }
+  .pg-foot { display: block; font-size: 12px; }
+  .foot-r { display: block; margin-top: 4px; }
+  .guide-grid { column-count: 1; }
+  .guide-page p { font-size: 15px; }
+  .guide-page .h { font-size: 17px; }
+  body.standalone { padding: 0; background: #fff; }
+}
+
 /* Standalone download */
 body.standalone { background: #e9ecef; margin: 0; padding: 8mm 0; }
 

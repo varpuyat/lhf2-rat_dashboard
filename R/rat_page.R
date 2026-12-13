@@ -120,6 +120,61 @@ item_chart <- function(s, show_reference = FALSE) {
   p
 }
 
+# ---- Phone version of the item chart ---------------------------------------------
+# Narrow and tall: wrapped labels, bigger text, and the average printed at the
+# end of each bar instead of a separate dot panel. Shown on screens under
+# ~760px wide; the A4 version is always used for printing.
+item_chart_compact <- function(s) {
+  it <- s$items
+  if (s$c_mode == "pending") it <- it %>% filter(section != "C")
+  it <- it %>% mutate(denom = n + n_dk)
+  sec_gap <- 1.1
+  it <- it %>% mutate(idx = row_number(),
+                      y = -(idx * 1.25 + sec_gap * (match(section, c("A", "B", "C")) - 1)))
+  seg <- it %>% select(item, y, denom, n0, n1, n2, n3, n_dk) %>%
+    pivot_longer(c(n0, n1, n2, n3, n_dk), names_to = "cat", values_to = "k") %>%
+    mutate(cat = recode(cat, n0 = "0", n1 = "1", n2 = "2", n3 = "3", n_dk = "DK"),
+           cat = factor(cat, levels = c("0", "1", "2", "3", "DK"))) %>%
+    arrange(item, cat) %>% group_by(item) %>%
+    mutate(p = ifelse(denom > 0, k / denom, 0), x1 = cumsum(p), x0 = x1 - p) %>%
+    ungroup() %>% filter(k > 0)
+  faded <- if (s$c_mode == "vantage") it$item[it$section == "C"] else character(0)
+  seg$alpha <- ifelse(seg$item %in% faded, 0.55, 1)
+
+  wrap <- function(x, w = 34) vapply(strwrap(x, w, simplify = FALSE), paste, character(1), collapse = "\n")
+  ylab <- setNames(wrap(sprintf("%s  %s", it$item, item_short[it$item])), it$y)
+  sec_hdr <- it %>% group_by(section) %>% summarise(y = max(y) + 0.95, .groups = "drop") %>%
+    mutate(label = paste0(section, " · ", c(A = "Revenue", B = "Planning & spending", C = "SHF")[section],
+                          ifelse(section == "C" & s$c_mode == "vantage", " (province’s)", "")))
+  mean_df <- it %>% filter(!is.na(mean))
+
+  ggplot() +
+    geom_rect(data = seg, aes(xmin = x0, xmax = x1, ymin = y - 0.42, ymax = y + 0.42,
+                              fill = cat, alpha = alpha), colour = "white", linewidth = 0.6) +
+    geom_text(data = seg %>% filter(k >= 2), aes(x = (x0 + x1) / 2, y = y, label = k, colour = cat),
+              size = 3.4, show.legend = FALSE) +
+    geom_text(data = mean_df, aes(x = 1.04, y = y, label = fmt2(mean)),
+              hjust = 0, size = 3.6, fontface = "bold", colour = "grey15") +
+    geom_text(data = sec_hdr, aes(x = 0, y = y, label = label), hjust = 0,
+              size = 3.6, fontface = "bold", colour = "grey20") +
+    annotate("text", x = 1.04, y = max(it$y) + 2.0, label = "Avg", hjust = 0, size = 3.2, colour = "grey35") +
+    scale_fill_manual(values = rating_cols, labels = rating_labels, name = NULL, drop = FALSE) +
+    scale_colour_manual(values = rating_text_col, guide = "none") +
+    scale_alpha_identity() +
+    scale_y_continuous(breaks = as.numeric(names(ylab)), labels = unname(ylab),
+                       expand = expansion(add = c(0.5, 0.9))) +
+    scale_x_continuous(limits = c(0, 1.24), expand = c(0, 0)) +
+    coord_cartesian(clip = "off") +
+    labs(x = NULL, y = NULL, caption = "Numbers inside the bars = number of people.") +
+    theme_minimal(base_size = 11) +
+    theme(panel.grid = element_blank(), axis.text.x = element_blank(),
+          axis.text.y = element_text(size = 9.6, colour = "grey15", hjust = 0, lineheight = 0.9),
+          legend.position = "none",
+          plot.caption = element_text(size = 8.6, colour = "grey40", hjust = 0),
+          plot.caption.position = "plot",
+          plot.margin = margin(4, 6, 4, 4))
+}
+
 plot_to_datauri <- function(p, width = 7.5, height = 4.6, res = 200) {
   f <- tempfile(fileext = ".png")
   on.exit(unlink(f))
@@ -156,6 +211,9 @@ build_summary_page <- function(s, show_reference = FALSE, prepared = Sys.Date(),
         div(class = "tile-n", note))
   }
 
+  n_rows <- if (s$c_mode == "pending") 16 else 19
+  chart_uri_phone <- plot_to_datauri(item_chart_compact(s), width = 4.4,
+                                     height = 1.6 + 0.43 * n_rows, res = 170)
   chart_uri <- plot_to_datauri(item_chart(s, show_reference),
                                width = 7.6, height = if (s$c_mode == "pending") 3.8 else 4.3)
 
@@ -172,8 +230,14 @@ build_summary_page <- function(s, show_reference = FALSE, prepared = Sys.Date(),
     div(class = "mirror",
         HTML("<b>A mirror, not a grade.</b> This shows how your staff see things. It has not been checked against records and does not rate any office or person.")),
     div(class = "tiles", sec_tile("A"), sec_tile("B"), sec_tile("C")),
-    div(class = "chart", tags$img(src = chart_uri,
-        alt = "Chart: how everyone answered each of the 19 questions, with the average for each")),
+    div(class = "chart",
+        tags$img(class = "chart-wide", src = chart_uri,
+                 alt = "Chart: how everyone answered each of the 19 questions, with the average for each"),
+        div(class = "phone-legend", lapply(names(rating_cols), function(k)
+          span(class = "pl-item", span(class = "pl-sw", style = paste0("background:", rating_cols[[k]])),
+               rating_labels[[k]]))),
+        tags$img(class = "chart-phone", src = chart_uri_phone, loading = "lazy",
+                 alt = "Chart: how everyone answered each of the 19 questions, with the average for each")),
     div(class = "cols",
       div(class = "col",
         div(class = "h", "Key points"),
@@ -209,6 +273,7 @@ build_guide_page <- function(lgu_name = NULL) {
 # Runs in the app preview and in the downloaded file (before printing).
 fit_script <- HTML("
 function ratFitPages(){
+  if (window.matchMedia && window.matchMedia('screen and (max-width: 760px)').matches) { document.querySelectorAll('.rat-page .cols').forEach(function(c){ c.style.fontSize=''; }); return; }
   document.querySelectorAll('.rat-page').forEach(function(pg){
     var cols = pg.querySelector('.cols'); if(!cols) return;
     var size = 1.0; cols.style.fontSize = '';
@@ -219,7 +284,8 @@ function ratFitPages(){
   });
 }
 window.addEventListener('load', ratFitPages);
-window.addEventListener('beforeprint', ratFitPages);
+window.addEventListener('beforeprint', function(){ setTimeout(ratFitPages, 0); });
+window.addEventListener('resize', ratFitPages);
 ")
 
 # Standalone HTML document (CSS inlined, images embedded) for download/print

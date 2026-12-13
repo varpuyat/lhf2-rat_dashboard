@@ -134,7 +134,7 @@ guide_sections <- function() list(
              "An average <b>below 2</b> means several people said “sometimes” or “not happening”. These are not pass marks.")),
   list(h = "Reading the chart",
        p = c("Each bar shows how everyone answered one question. The numbers inside are the number of people. Grey means “Don’t know”.",
-             "The dot on the right is the average. <b>Look at the bar too</b>: the same average can mean everyone agrees, or that people are split.")),
+             "The number at the end of each row is the average (on a computer it is also shown as a dot). <b>Look at the bar too</b>: the same average can mean everyone agrees, or that people are split.")),
   list(h = "“Don’t know” answers",
        p = c("These are left out of the averages, never counted as zero. Many “Don’t know” answers on one question usually mean the information does not reach every office.")),
   list(h = "Small numbers",
