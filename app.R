@@ -109,7 +109,7 @@ server <- function(input, output, session) {
   dat <- reactive({
     req(raw_v())
     withProgress(message = "Preparing summaries…", value = 0.6,
-      load_rat_data(raw_v(), paths$psgc, paths$crosswalk))
+      load_rat_data(raw_v(), paths$psgc, paths$crosswalk, fixes = read_name_fixes()))
   })
 
   current_lgu <- reactive({
@@ -244,13 +244,17 @@ server <- function(input, output, session) {
     req(is_team()); d <- dat()
     tagList(tags$b("Data: "), d$responses_file, tags$br(),
             sprintf("%d responses · %d LGUs", nrow(d$resp), nrow(d$lgu_index)), tags$br(),
-            if (d$n_unresolved > 0) span(style = "color:#9c3d0c",
-              sprintf("%d response(s) not matched to an LGU — see About the data.", d$n_unresolved)))
+            if (nrow(d$review) > 0) span(style = "color:#9c3d0c",
+              sprintf("%d LGU name(s) need checking (%d response(s) not matched) — see About the data.",
+                      nrow(d$review), d$n_unresolved)))
   })
+
+  output$dl_review <- downloadHandler(
+    filename = function() sprintf("RAT_names_to_check_%s.csv", format(Sys.Date(), "%Y-%m-%d")),
+    content = function(file) write.csv(dat()$review, file, row.names = FALSE, fileEncoding = "UTF-8"))
 
   output$about <- renderUI({
     req(is_team()); d <- dat(); s <- summ()
-    unres <- d$resp %>% filter(is.na(psgc10)) %>% count(raw_name, lgu_type, province, name = "responses")
     tagList(
       h5("How the numbers are produced"),
       tags$ul(
@@ -264,10 +268,22 @@ server <- function(input, output, session) {
       h5("Matching respondents to LGUs"),
       p("Same override tables as the pipeline (source: ", tags$code(d$overrides_source), "). ",
         "Difference: hospital respondents of an HUC/ICC stay with the city."),
-      if (nrow(unres)) tagList(p(sprintf("%d response(s) not matched. Add their spelling to manual_overrides in the Rmd:", sum(unres$responses))),
-        tags$table(class = "items table", tags$thead(tags$tr(tags$th("Typed LGU name"), tags$th("LGU type"), tags$th("Province"), tags$th("Responses"))),
-          tags$tbody(lapply(seq_len(nrow(unres)), function(i) tags$tr(lapply(unres[i, ], tags$td))))))
-      else p("All responses were matched to an LGU."),
+      h5("LGU names that need checking"),
+      if (nrow(d$review)) tagList(
+        p(class = "small", "To correct one, add a row to the name-fixes sheet (or data/name_fixes.csv): ",
+          tags$b("typed_name"), " exactly as shown, ", tags$b("province"), " (or blank for any), and ",
+          tags$b("lgu"), " — the correct LGU as listed in the form options (e.g. \u201cIloilo City\u201d) ",
+          "or its PSGC code. Then click Get latest responses."),
+        downloadButton("dl_review", "Download this list (CSV)", class = "btn-sm mb-2"),
+        tags$table(class = "items table",
+          tags$thead(tags$tr(lapply(c("Issue", "Typed name", "LGU type", "Province", "Responses", "Now counted under", "Suggested LGU"), tags$th))),
+          tags$tbody(lapply(seq_len(nrow(d$review)), function(i) {
+            r <- d$review[i, ]
+            tags$tr(lapply(c(r$issue, r$typed_name, r$lgu_type, r$province, r$responses,
+                             ifelse(is.na(r$assigned), "— (left out)", r$assigned),
+                             ifelse(is.na(r$suggestion), "", r$suggestion)), tags$td))
+          }))))
+      else p("Every response was matched to an LGU with no issues."),
       h5("Access"),
       p(if (access$open) "Open mode: no access codes set up (fine for local use; set codes before sharing a URL)."
         else sprintf("%d LGU codes loaded%s.", if (is.null(access$codes)) 0 else nrow(access$codes),

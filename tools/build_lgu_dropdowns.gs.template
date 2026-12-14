@@ -1,0 +1,132 @@
+/**
+ * build_lgu_dropdowns.gs — turns the RAT form's free-text "LGU Name" into
+ * province-by-province dropdowns, so every answer matches an LGU exactly.
+ *
+ * HOW TO RUN (about 10 minutes, once):
+ *  1. ALWAYS try it on a COPY of the form first (in Google Forms: ⋮ → Make a copy).
+ *  2. Go to script.google.com → New project. Delete what is there, paste this whole file.
+ *  3. Put the form's ID in FORM_ID below (the long code in the form's edit link:
+ *     docs.google.com/forms/d/<THIS PART>/edit).
+ *  4. Choose the function buildLguDropdowns in the toolbar and click Run.
+ *     Approve the permission request (it needs to edit your form).
+ *  5. Read the log (View → Logs / Execution log). It lists any Province choices
+ *     it could not match; those go to the "not listed" section.
+ *  If it stops with "Exceeded maximum execution time", just click Run again —
+ *  it continues where it left off.
+ *
+ * WHAT IT DOES:
+ *  - After the section with the Province question, adds one section per province
+ *    with a dropdown "LGU Name": the provincial government first, then its cities
+ *    and municipalities. One extra section covers HUCs, NCR and other cities not
+ *    under a province (for "Not applicable (e.g. HUC)").
+ *  - Every list ends with "My LGU is not listed" → a short section to type the name.
+ *  - The Province question then sends each respondent to their province's section.
+ *  - Removes the old free-text "LGU Name" question (its past answers stay in the
+ *    response sheet). Set DELETE_OLD_LGU_QUESTION = false to keep it.
+ *
+ * Lists generated from PSGC 1Q 2026 by tools/make_form_lgu_options.R.
+ */
+
+const FORM_ID = 'PASTE_THE_FORM_ID_HERE';
+const DELETE_OLD_LGU_QUESTION = true;
+
+const SECTION_PREFIX = 'Your LGU — ';
+const FALLBACK_TITLE = 'Your LGU (not in the list)';
+const FALLBACK_QUESTION = 'LGU Name (type the name of your LGU)';
+const NOT_LISTED = 'My LGU is not listed';
+const OTHER_SECTION = 'HUC, NCR and other cities not under a province';
+const LIST_HELP = 'Choose your LGU. If you work for the provincial government (including the Provincial Health Office or a provincial hospital), choose "Provincial Government of …".';
+
+const LGU_LISTS = __DATA__;
+
+function buildLguDropdowns() {
+  if (FORM_ID.indexOf('PASTE') === 0) throw new Error('Put the form ID in FORM_ID first.');
+  const form = FormApp.openById(FORM_ID);
+  const T = FormApp.ItemType;
+
+  // 1. Find the Province question and the next existing section after it.
+  let items = form.getItems();
+  const prov = items.find(function (it) {
+    return /^province\b/i.test(it.getTitle().trim()) &&
+           (it.getType() === T.LIST || it.getType() === T.MULTIPLE_CHOICE);
+  });
+  if (!prov) throw new Error('Could not find a dropdown or multiple-choice question titled "Province".');
+  const isOurs = function (it) {
+    const t = it.getTitle();
+    return it.getType() === T.PAGE_BREAK && (t.indexOf(SECTION_PREFIX) === 0 || t === FALLBACK_TITLE);
+  };
+  const nextBreak = items.find(function (it) {
+    return it.getIndex() > prov.getIndex() && it.getType() === T.PAGE_BREAK && !isOurs(it);
+  });
+  if (!nextBreak) throw new Error('The Province question must be followed by another section (page break).');
+  const nextPage = nextBreak.asPageBreakItem();
+
+  // 2. Fallback section (typed answer), placed just before the next section.
+  let fallback = items.find(function (it) { return it.getType() === T.PAGE_BREAK && it.getTitle() === FALLBACK_TITLE; });
+  if (!fallback) {
+    const pb = form.addPageBreakItem().setTitle(FALLBACK_TITLE)
+      .setHelpText('Please type the name of your LGU and its province.');
+    moveBefore_(form, pb, nextBreak);
+    const q = form.addTextItem().setTitle(FALLBACK_QUESTION).setRequired(true);
+    moveBefore_(form, q, nextBreak);
+    fallback = form.getItemById(pb.getId());
+  }
+  const fallbackPage = fallback.asPageBreakItem();
+
+  // 3. One section per province (+ the HUC/NCR section), before the fallback.
+  const existing = {};
+  form.getItems(T.PAGE_BREAK).forEach(function (it) {
+    if (it.getTitle().indexOf(SECTION_PREFIX) === 0) existing[it.getTitle().slice(SECTION_PREFIX.length)] = it;
+  });
+  const pageFor = {};
+  Object.keys(LGU_LISTS).forEach(function (name, k) {
+    if (existing[name]) { pageFor[name] = existing[name].asPageBreakItem(); return; }
+    const pb = form.addPageBreakItem().setTitle(SECTION_PREFIX + name);
+    moveBefore_(form, pb, fallback);
+    const list = form.addListItem().setTitle('LGU Name').setHelpText(LIST_HELP).setRequired(true);
+    const choices = LGU_LISTS[name].map(function (lab) { return list.createChoice(lab, nextPage); });
+    choices.push(list.createChoice(NOT_LISTED, fallbackPage));
+    list.setChoices(choices);
+    moveBefore_(form, list, fallback);
+    pageFor[name] = pb;
+    if (k % 10 === 0) Logger.log('Added section ' + (k + 1) + ' of ' + Object.keys(LGU_LISTS).length + ': ' + name);
+  });
+
+  // 4. Send each Province choice to its section.
+  const norm = function (s) {
+    return String(s).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
+      .replace(/\(.*?\)/g, ' ').replace(/^\s*province of\s+/, '').replace(/[^a-z0-9]+/g, ' ').trim();
+  };
+  const byNorm = {};
+  Object.keys(pageFor).forEach(function (name) { byNorm[norm(name)] = pageFor[name]; });
+  const typed = prov.getType() === T.LIST ? prov.asListItem() : prov.asMultipleChoiceItem();
+  const unmatched = [];
+  const newChoices = typed.getChoices().map(function (c) {
+    const v = c.getValue();
+    let target = byNorm[norm(v)];
+    if (!target && /huc|ncr|metro manila|not applicable|highly urbani[sz]ed/i.test(v)) target = pageFor[OTHER_SECTION];
+    if (!target) { unmatched.push(v); target = fallbackPage; }
+    return typed.createChoice(v, target);
+  });
+  typed.setChoices(newChoices);
+
+  // 5. Remove the old free-text LGU Name question (past answers stay in the sheet).
+  if (DELETE_OLD_LGU_QUESTION) {
+    const firstOurs = pageFor[Object.keys(pageFor)[0]].getIndex();
+    form.getItems(T.TEXT).forEach(function (it) {
+      if (/^lgu name/i.test(it.getTitle().trim()) && it.getTitle() !== FALLBACK_QUESTION &&
+          it.getIndex() < firstOurs) {
+        Logger.log('Removed old question: ' + it.getTitle());
+        form.deleteItem(it);
+      }
+    });
+  }
+
+  Logger.log('Done. ' + Object.keys(pageFor).length + ' LGU sections.');
+  Logger.log(unmatched.length ? 'Province choices sent to "not listed" (check these): ' + unmatched.join(' | ')
+                              : 'Every Province choice was matched to a section.');
+}
+
+function moveBefore_(form, typedItem, anchor) {
+  form.moveItem(form.getItemById(typedItem.getId()), anchor.getIndex());
+}

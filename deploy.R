@@ -28,7 +28,9 @@ files <- c("app.R",
            list.files("www", full.names = TRUE),
            "data/psgc_lookup.rds",
            "data/ratv_item_crosswalk.csv",
-           "data/respondent_group_overrides.csv")
+           "data/respondent_group_overrides.csv",
+           "data/form_lgu_options.csv",
+           "data/name_fixes.csv")
 if (file.exists(paths$codes)) files <- c(files, paths$codes)
 if (file.exists("RAT_Processing_fixed.Rmd")) files <- c(files, "RAT_Processing_fixed.Rmd")
 

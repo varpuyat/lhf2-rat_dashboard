@@ -169,4 +169,7 @@ manual_overrides_typed <- tibble::tribble(
   "LGU-Romblon,Romblon", "Municipality", "1705910000",
   "LGU ROMBLON", "Municipality", "1705910000",
   "Romblon",  "Province", "1705900000",
+  # ADDED 2026-12: "Isabela" typed as a Province is Isabela (Region II), not
+  # the Negros Occidental municipality that the name-only override points to.
+  "Isabela",  "Province", "0203100000",
 )

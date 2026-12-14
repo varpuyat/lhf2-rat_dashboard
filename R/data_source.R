@@ -16,6 +16,11 @@
 #   RAT_SA_KEY_JSON  OR the key's full JSON text (handy on Connect Cloud,
 #                    where secrets are entered as environment variables)
 #   RAT_TEAM_CODE    access code for the LHF2 team (full view)
+#   RAT_NAME_FIXES_SHEET_ID  optional: a Google Sheet where the team corrects
+#                    LGU names the app could not match (columns typed_name,
+#                    province, lgu), shared with the service account. Changes
+#                    apply the next time the app reads the data. Otherwise
+#                    data/name_fixes.csv.
 #   RAT_CODES_SHEET_ID  optional: a private Google Sheet holding the LGU access
 #                    codes (columns psgc10, lgu_name, code), shared with the
 #                    same service account. Lets the team add/reissue codes
@@ -45,6 +50,7 @@ read_settings <- function(path = file.path("secrets", "settings.txt")) {
   }
   list(sheet_id = get("RAT_SHEET_ID"),
        codes_sheet_id = get("RAT_CODES_SHEET_ID"),
+       fixes_sheet_id = get("RAT_NAME_FIXES_SHEET_ID"),
        sheet_tab = get("RAT_SHEET_TAB", rat_config$responses_sheet),
        sa_key   = sa_key,
        team_code = get("RAT_TEAM_CODE"),
@@ -98,6 +104,31 @@ read_responses <- function(force = FALSE, st = read_settings()) {
   }
   stop("No responses found. Set up the Google Sheet connection, run prepare_extract.R, ",
        "or put the responses workbook in data/.")
+}
+
+# ---- Name fixes ------------------------------------------------------------------
+# Team corrections for LGU names the app could not match. One row per typed
+# name: typed_name (exactly as in the responses), province (optional; leave
+# blank to apply in any province), lgu (the LGU as listed in
+# data/form_lgu_options.csv, e.g. "Iloilo City", or its 10-digit PSGC code).
+
+read_name_fixes <- function(st = read_settings()) {
+  fx <- NULL
+  if (!is.na(st$fixes_sheet_id) && file.exists(st$sa_key) &&
+      requireNamespace("googlesheets4", quietly = TRUE)) {
+    fx <- tryCatch({
+      googlesheets4::gs4_auth(path = st$sa_key)
+      as.data.frame(googlesheets4::read_sheet(st$fixes_sheet_id, col_types = "c"))
+    }, error = function(e) { warning("Could not read the name-fixes sheet: ", conditionMessage(e)); NULL })
+  }
+  f <- file.path("data", "name_fixes.csv")
+  if (is.null(fx) && file.exists(f)) fx <- read.csv(f, colClasses = "character", encoding = "UTF-8")
+  if (is.null(fx) || !nrow(fx)) return(NULL)
+  names(fx) <- tolower(trimws(names(fx)))
+  if (!all(c("typed_name", "lgu") %in% names(fx))) {
+    warning("The name-fixes sheet needs columns typed_name, province, lgu."); return(NULL)
+  }
+  fx[!is.na(fx$typed_name) & nzchar(trimws(fx$typed_name)) & !is.na(fx$lgu), , drop = FALSE]
 }
 
 # ---- Access codes --------------------------------------------------------------

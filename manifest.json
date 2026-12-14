@@ -2440,7 +2440,13 @@
   },
   "files": {
     "app.R": {
-      "checksum": "df868b7db8648f3b793f1cf131d8f269"
+      "checksum": "b1af1f26c14440f6b854b99ca7abb390"
+    },
+    "data/form_lgu_options.csv": {
+      "checksum": "04af3427e793745460a563e51627149e"
+    },
+    "data/name_fixes.csv": {
+      "checksum": "2260799585a6c9a258bf059d44ee6069"
     },
     "data/psgc_lookup.rds": {
       "checksum": "90625bf50c605dfd572cdfe23664f0dc"
@@ -2452,13 +2458,13 @@
       "checksum": "e26647d5eebadee1655c426233cd6f22"
     },
     "R/data_source.R": {
-      "checksum": "818a670aec3d769086934b597c96b537"
+      "checksum": "318f2164f837e81345ca56c0364f5571"
     },
     "R/lgu_overrides.R": {
-      "checksum": "449b9d89bc4d53f48365ed5a5471690b"
+      "checksum": "91d46e80e45f7e0c4160566a3dfc65e6"
     },
     "R/rat_core.R": {
-      "checksum": "26e63647ef30cb741915a629a7b38df6"
+      "checksum": "e719b07e0234f311339e85ffa26bd829"
     },
     "R/rat_page.R": {
       "checksum": "b590c660804119e0f9a53832ed98f006"

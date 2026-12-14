@@ -22,6 +22,17 @@ suppressPackageStartupMessages({
 
 # ---- Configuration -----------------------------------------------------------
 
+# Read one setting from an environment variable, else secrets/settings.txt
+.rat_setting <- function(key, default) {
+  e <- Sys.getenv(key, ""); if (nzchar(e)) return(e)
+  f <- file.path("secrets", "settings.txt")
+  if (file.exists(f)) {
+    ln <- grep(paste0("^\\s*", key, "\\s*="), readLines(f, warn = FALSE), value = TRUE)
+    if (length(ln)) { v <- trimws(sub("^[^=]*=", "", ln[1])); if (nzchar(v)) return(v) }
+  }
+  default
+}
+
 rat_config <- list(
   responses_sheet = "Form Responses 1",
   psgc_sheet      = "PSGC",
@@ -31,7 +42,11 @@ rat_config <- list(
   overrides_rmd_path = "RAT_Processing_fixed.Rmd",
 
   # Same switches as the pipeline
-  require_manual_match          = TRUE,
+  # TRUE (default, same as the pipeline): only LGU names in the override
+  # tables are accepted. FALSE: names not in the tables are also matched
+  # automatically against the PSGC list (useful for demo or new sites whose
+  # spellings have not been added yet). Set RAT_REQUIRE_MANUAL_MATCH=FALSE.
+  require_manual_match          = !identical(toupper(.rat_setting("RAT_REQUIRE_MANUAL_MATCH", "TRUE")), "FALSE"),
   hospital_to_province_fallback = TRUE,
   province_office_fallback      = TRUE,
   hospital_offices      = c("Hospital Finance", "Chief of Hospital"),
@@ -261,7 +276,7 @@ load_psgc <- function(psgc_path, sheet = rat_config$psgc_sheet,
 #' `responses` is either a path to the .xlsx export or a data frame already read
 #' (e.g. from the Google Sheet by read_responses() in R/data_source.R).
 load_rat_data <- function(responses, psgc_path, crosswalk_path = NULL,
-                          cfg = rat_config) {
+                          cfg = rat_config, fixes = NULL) {
 
   ov   <- load_overrides(cfg$overrides_rmd_path)
   psgc <- load_psgc(psgc_path, cfg$psgc_sheet)
@@ -275,16 +290,77 @@ load_rat_data <- function(responses, psgc_path, crosswalk_path = NULL,
   raw <- raw[, !empty, drop = FALSE]
   col_of <- function(nm) {
     hit <- which(trimws(names(raw)) == nm)
+    # v2 of the form added wording to some headers, e.g.
+    # "LGU Name (Province/Municipality/City/HUC)"
+    if (!length(hit)) hit <- which(startsWith(trimws(names(raw)), paste0(nm, " ")) |
+                                   startsWith(trimws(names(raw)), paste0(nm, "(")))
     if (!length(hit)) stop("Missing expected column in the responses sheet: ", nm)
     names(raw)[hit[1]]
   }
+  # LGU name: the dropdown version of the form creates one "LGU Name" column per
+  # province section (plus the typed "not listed" answer and the old free-text
+  # column). Each respondent answers only one of them, so they are merged.
+  lgu_name_answers <- function() {
+    cand <- which(startsWith(trimws(names(raw)), "LGU Name"))
+    if (!length(cand)) stop("Missing expected column in the responses sheet: LGU Name")
+    vals <- as.character(raw[[cand[1]]])
+    for (h in cand[-1]) {
+      v <- as.character(raw[[h]])
+      fill <- (is.na(vals) | trimws(vals) == "") & !is.na(v) & trimws(v) != ""
+      vals[fill] <- v[fill]
+    }
+    vals
+  }
+  # Office: use the column holding the fixed list of offices. In v2 of the form
+  # "Respondent Office" became free text and the fixed list moved to
+  # "Respondent Office 2".
+  office_levels_fixed <- c("Health", "Chief of Hospital", "Hospital Finance", "Budget",
+                           "Treasury", "Accounting", "Planning", "SHF Focal", "LHB Member", "Other")
+  office_col <- function() {
+    cand <- which(startsWith(trimws(names(raw)), "Respondent Office"))
+    if (!length(cand)) stop("Missing expected column in the responses sheet: Respondent Office")
+    share <- vapply(cand, function(h) {
+      v <- trimws(as.character(raw[[h]])); v <- v[!is.na(v) & v != ""]
+      if (!length(v)) 0 else mean(v %in% office_levels_fixed)
+    }, numeric(1))
+    names(raw)[cand[which.max(share)]]
+  }
   raw <- raw[!is.na(raw[[col_of("Timestamp")]]), , drop = FALSE]
 
-  item_col <- vapply(all_items, function(it) {
-    hit <- which(grepl(paste0("^", it, "\\b|^", it, "\\."), names(raw)))
-    if (length(hit) != 1) stop("Could not uniquely locate item column: ", it)
-    names(raw)[hit]
-  }, character(1))
+  # Each item's answers. A form edit (question deleted and re-added) can leave
+  # TWO columns for the same item, each holding part of the answers; these are
+  # merged row by row (first non-empty answer wins).
+  item_vals <- lapply(setNames(all_items, all_items), function(it) {
+    hit <- which(grepl(paste0("^\\s*", it, "\\b|^\\s*", it, "\\."), names(raw)))
+    # Newer form versions split some items into sub-questions (e.g. B8a = the
+    # 0-3 rating, B8b = a checkbox list of procurement problems; change log C7).
+    # Use the sub-question whose answers are 0-3 ratings / "Don't know".
+    if (!length(hit)) {
+      sub <- which(grepl(paste0("^\\s*", it, "[a-z]\\b|^\\s*", it, "[a-z]\\."), names(raw)))
+      if (length(sub)) {
+        rating_share <- vapply(sub, function(h) {
+          v <- trimws(as.character(raw[[h]])); v <- v[!is.na(v) & v != ""]
+          if (!length(v)) return(0)
+          mean(grepl("^[0-3]\\b|^[0-3]\\s*[-.:)]|^DK|Don.t Know|^N/?A", v, ignore.case = TRUE))
+        }, numeric(1))
+        if (max(rating_share) >= 0.8) {
+          hit <- sub[which.max(rating_share)]
+          message("Item ", it, ": using sub-question '", substr(trimws(names(raw)[hit]), 1, 60), "'.")
+        }
+      }
+    }
+    if (!length(hit)) stop("No column found for item ", it, ". Headers starting with ",
+                           substr(it, 1, 1), ": ",
+                           paste(grep(paste0("^\\s*", substr(it, 1, 1)), names(raw), value = TRUE), collapse = " | "))
+    vals <- as.character(raw[[hit[1]]])
+    for (h in hit[-1]) {
+      v <- as.character(raw[[h]])
+      fill <- (is.na(vals) | trimws(vals) == "") & !is.na(v) & trimws(v) != ""
+      vals[fill] <- v[fill]
+    }
+    if (length(hit) > 1) message("Item ", it, ": merged ", length(hit), " columns.")
+    vals
+  })
   explain_cols <- grep("^Please explain your answer", names(raw), value = TRUE)
   other_text_cols <- grep("^Anything else|^Feedback on this instrument|^Notes on involvement",
                           names(raw), value = TRUE)
@@ -298,14 +374,14 @@ load_rat_data <- function(responses, psgc_path, crosswalk_path = NULL,
   resp <- tibble(
     row_in_sheet = seq_len(nrow(raw)) + 1L,
     timestamp = coerce_timestamp(raw[[col_of("Timestamp")]]),
-    raw_name  = as.character(raw[[col_of("LGU Name")]]),
+    raw_name  = lgu_name_answers(),
     lgu_type  = as.character(raw[[col_of("LGU Type")]]),
     province  = as.character(raw[[col_of("Province")]]),
-    office    = trimws(as.character(raw[[col_of("Respondent Office")]]))
+    office    = trimws(as.character(raw[[office_col()]]))
   )
   for (it in all_items) {
-    resp[[it]] <- parse_score(raw[[item_col[[it]]]])
-    resp[[paste0(it, "_st")]] <- classify_response(raw[[item_col[[it]]]])
+    resp[[it]] <- parse_score(item_vals[[it]])
+    resp[[paste0(it, "_st")]] <- classify_response(item_vals[[it]])
   }
   for (ph in names(inv_col)) {
     resp[[paste0("inv_", ph)]] <- if (is.na(inv_col[[ph]])) NA_integer_ else parse_score(raw[[inv_col[[ph]]]])
@@ -318,15 +394,88 @@ load_rat_data <- function(responses, psgc_path, crosswalk_path = NULL,
     transmute(pn = normalize_name(psgc_name), prefix = substr(psgc10, 1, 5)) %>%
     filter(pn != "") %>% distinct(pn, .keep_all = TRUE)
   prov_prefix_lookup <- setNames(prov_tbl$prefix, prov_tbl$pn)
-  reported_prov_prefix <- function(p) unname(prov_prefix_lookup[normalize_name(p)])
+  # "Davao de Oro (Compostela Valley)" -> "Davao de Oro"
+  reported_prov_prefix <- function(p) unname(prov_prefix_lookup[normalize_name(gsub("\\(.*?\\)", " ", p))])
 
   # --- Resolve each distinct (name, type, province) key ----------------------
   norm_key <- function(x) trimws(gsub("\\s+", " ", as.character(x)))
   ov_keys  <- norm_key(names(ov$manual))
   ov_typed_lvl <- vapply(ov$typed$lgu_type, type_to_level, character(1))
 
-  resolve_one <- function(raw_name, lgu_type) {
+  # Dropdown options of the form (tools/make_form_lgu_options.R). An answer that
+  # is exactly one of these labels, within the respondent's province section,
+  # is matched straight to its PSGC code.
+  opt_path <- file.path("data", "form_lgu_options.csv")
+  opts <- if (file.exists(opt_path)) read.csv(opt_path, colClasses = "character", encoding = "UTF-8") else NULL
+  opt_key <- function(x) toupper(trimws(gsub("\\s+", " ", as.character(x))))
+  match_option <- function(raw_name, province) {
+    if (is.null(opts) || is.na(raw_name)) return(NA_character_)
+    pre <- reported_prov_prefix(province)
+    sec <- if (is.na(pre)) "OTHER" else pre
+    hit <- opts$psgc10[opts$section_key == sec & opt_key(opts$label) == opt_key(raw_name)]
+    if (length(hit) == 1) hit else NA_character_
+  }
+
+  # --- Team name fixes (name-fixes sheet / data/name_fixes.csv) -------------
+  # Columns: typed_name, province (optional), lgu (a dropdown label from
+  # data/form_lgu_options.csv, or a 10-digit PSGC code).
+  fix_code <- function(lgu, pre) {
+    lgu <- trimws(as.character(lgu))
+    if (grepl("^[0-9]{9,10}$", lgu)) return(zero_pad10(lgu))
+    if (is.null(opts)) return(NA_character_)
+    m <- opts$psgc10[opt_key(opts$label) == opt_key(lgu) & (is.na(pre) | opts$section_key == pre)]
+    if (!length(m)) m <- opts$psgc10[opt_key(opts$label) == opt_key(lgu)]
+    if (length(unique(m)) == 1) m[1] else NA_character_
+  }
+  if (!is.null(fixes) && nrow(fixes)) {
+    fixes <- as.data.frame(fixes, stringsAsFactors = FALSE)
+    if (is.null(fixes$province)) fixes$province <- NA_character_
+    fixes$pre  <- vapply(fixes$province, function(p) if (is.na(p) || !nzchar(trimws(p))) NA_character_ else reported_prov_prefix(p), character(1))
+    fixes$code <- mapply(fix_code, fixes$lgu, fixes$pre)
+  }
+  match_fix <- function(raw_name, province) {
+    if (is.null(fixes) || !nrow(fixes) || is.na(raw_name)) return(NA_character_)
+    pre <- reported_prov_prefix(province)
+    hit <- fixes$code[opt_key(fixes$typed_name) == opt_key(raw_name) & !is.na(fixes$code) &
+                      (is.na(fixes$pre) | (!is.na(pre) & fixes$pre == pre))]
+    if (length(hit)) hit[1] else NA_character_
+  }
+
+  # --- Province-aware suggestion for names not in any list -----------------
+  # Looks first among the LGUs of the respondent's own province (so a common
+  # name like "San Jose" cannot land in another province); a respondent who
+  # says they are a Province is compared with province names.
+  prov_rows <- psgc[psgc$geo_level == "Prov", ]
+  suggest <- function(raw_name, lgu_type, province) {
+    target <- normalize_name(raw_name)
+    if (is.na(raw_name) || !nzchar(target)) return(c(NA, "none", "0"))
+    jw <- function(cands) 1 - stringdist::stringdist(target, normalize_name(cands), method = "jw", p = 0.1)
+    if (identical(type_to_level(lgu_type), "Prov")) {
+      sc <- jw(prov_rows$psgc_name); i <- which.max(sc)
+      return(c(prov_rows$psgc10[i], "auto_province", as.character(round(sc[i], 3))))
+    }
+    pre <- reported_prov_prefix(province)
+    if (!is.null(opts)) {
+      pool <- opts[opts$section_key == (if (is.na(pre)) "OTHER" else pre) & opts$kind != "Province", ]
+      if (nrow(pool)) {
+        sc <- pmax(jw(pool$label), jw(unname(setNames(psgc$psgc_name, psgc$psgc10)[pool$psgc10])), na.rm = TRUE)
+        i <- which.max(sc)
+        if (sc[i] >= 0.93 || is.na(pre)) return(c(pool$psgc10[i], "auto_in_province", as.character(round(sc[i], 3))))
+      }
+    }
+    # Last resort: anywhere in the country at that level (suggestion only)
+    lvl <- type_to_level(lgu_type)
+    cand <- if (is.na(lvl)) psgc else psgc[psgc$geo_level == lvl, ]
+    sc <- jw(cand$psgc_name); i <- which.max(sc)
+    c(cand$psgc10[i], "auto_anywhere", as.character(round(sc[i], 3)))
+  }
+
+  resolve_one <- function(raw_name, lgu_type, province) {
     rn <- norm_key(raw_name)
+    fc <- match_fix(raw_name, province)
+    if (!is.na(fc)) return(c(fc, "fix", "1"))
+    oc <- match_option(raw_name, province)
+    if (!is.na(oc)) return(c(oc, "manual", "1"))
     if (!is.na(raw_name)) {
       want <- type_to_level(lgu_type)
       hit <- ov$typed[norm_key(ov$typed$raw_name) == rn & !is.na(want) & ov_typed_lvl == want, ]
@@ -334,33 +483,32 @@ load_rat_data <- function(responses, psgc_path, crosswalk_path = NULL,
       mi <- match(rn, ov_keys)
       if (!is.na(mi)) return(c(unname(ov$manual[[mi]]), "manual", "1"))
     }
-    lvl <- type_to_level(lgu_type)
-    cand <- if (is.na(lvl)) psgc else psgc[psgc$geo_level == lvl, ]
-    if (!nrow(cand)) cand <- psgc
-    d <- stringdist::stringdist(normalize_name(raw_name), cand$norm, method = "jw", p = 0.1)
-    i <- which.min(d)
-    c(cand$psgc10[i], "fuzzy", as.character(round(1 - d[i], 3)))
+    suggest(raw_name, lgu_type, province)
   }
 
   keys <- resp %>% distinct(raw_name, lgu_type, province)
-  res  <- t(mapply(resolve_one, keys$raw_name, keys$lgu_type))
+  res  <- t(mapply(resolve_one, keys$raw_name, keys$lgu_type, keys$province))
   keys$psgc10 <- res[, 1]; keys$match_method <- res[, 2]
   keys$match_score <- as.numeric(res[, 3])
   keys <- keys %>%
     mutate(hospital_name = grepl(cfg$hospital_name_pattern, raw_name, perl = TRUE),
+           suggest_psgc10 = psgc10, suggest_score = match_score,
            resolution = case_when(
-             match_method == "manual"                             ~ "scored",
+             match_method %in% c("manual", "fix")                 ~ "scored",
              hospital_name & cfg$hospital_to_province_fallback    ~ "hospital->province",
              cfg$require_manual_match                             ~ "QUARANTINED",
-             match_score >= 0.93                                  ~ "scored",
-             TRUE                                                 ~ "QUARANTINED"))
+             match_method %in% c("auto_in_province", "auto_province") &
+               match_score >= 0.93                                ~ "scored",
+             TRUE                                                 ~ "QUARANTINED"),
+           match_method = ifelse(match_method == "fix", "manual", match_method),
+           auto_accepted = resolution == "scored" & match_method %in% c("auto_in_province", "auto_province"))
 
   resp <- resp %>%
     left_join(keys, by = c("raw_name", "lgu_type", "province")) %>%
     mutate(psgc10 = ifelse(resolution == "QUARANTINED", NA_character_, psgc10),
            .rep_prefix = vapply(province, reported_prov_prefix, character(1)),
            .is_hosp = hospital_name | office %in% cfg$hospital_offices,
-           .in_city_system = match_method == "manual" & !is.na(psgc10) &
+           .in_city_system = match_method %in% c("manual", "auto_in_province") & !is.na(psgc10) &
              unname(psgc_class[psgc10]) %in% c("HUC", "ICC"),
            .hosp_assign = cfg$hospital_to_province_fallback & .is_hosp & !is.na(.rep_prefix) &
              !(cfg$keep_hospital_in_city_system & .in_city_system),
@@ -373,7 +521,8 @@ load_rat_data <- function(responses, psgc_path, crosswalk_path = NULL,
              !is.na(.rep_prefix) & resolution == "QUARANTINED" & !.hosp_assign,
            psgc10 = ifelse(.prov_assign, paste0(.rep_prefix, "00000"), psgc10),
            resolution = ifelse(.prov_assign, "scored", resolution),
-           psgc10 = ifelse(resolution == "QUARANTINED", NA_character_, psgc10)) %>%
+           psgc10 = ifelse(resolution == "QUARANTINED", NA_character_, psgc10),
+           placed_by_province = .prov_assign, reported_prefix = .rep_prefix) %>%
     select(-starts_with("."))
 
   # --- LGU attributes ----------------------------------------------------------
@@ -436,7 +585,41 @@ load_rat_data <- function(responses, psgc_path, crosswalk_path = NULL,
                           sprintf("%s, %s (%s)", lgu_name, parent_province, lgu_kind))) %>%
     arrange(lgu_name)
 
-  list(resp = resp, lgu_index = lgu_index, crosswalk = crosswalk,
+  # --- "Needs checking" list for the team --------------------------------
+  nm <- function(code) ifelse(is.na(code), NA_character_, unname(psgc_names[code]))
+  in_section <- function(code, pre) {
+    if (is.null(opts)) return(rep(TRUE, length(code)))
+    sec <- ifelse(is.na(pre), "OTHER", pre)
+    paste(sec, code) %in% paste(opts$section_key, opts$psgc10)
+  }
+  review <- resp %>%
+    group_by(raw_name, lgu_type, province) %>%
+    summarise(responses = n(), psgc10 = first(psgc10), method = first(match_method),
+              suggest_psgc10 = first(suggest_psgc10), score = first(suggest_score),
+              by_prov = any(placed_by_province, na.rm = TRUE),
+              auto_acc = any(auto_accepted, na.rm = TRUE),
+              pre = first(reported_prefix), .groups = "drop") %>%
+    # Only what needs a person: exact matches, hospital staff routed to their
+    # province, and provincial offices placed under their province are fine.
+    mutate(auto = auto_acc & !by_prov & !is.na(psgc10) & psgc10 == suggest_psgc10,
+           issue = case_when(
+             is.na(psgc10)                                          ~ "1 Not matched (left out)",
+             !by_prov & !is.na(pre) & !in_section(psgc10, pre)      ~ "2 LGU is not in the province they picked",
+             auto & score < 0.999                                   ~ "3 Close match, not exact: please confirm",
+             TRUE                                                   ~ NA_character_),
+           assigned = nm(psgc10),
+           # In the same wording as the form lists, so it can be pasted into the
+           # name-fixes sheet as-is
+           sug_label = if (is.null(opts)) nm(suggest_psgc10) else
+             coalesce(opts$label[match(suggest_psgc10, opts$psgc10)], nm(suggest_psgc10)),
+           suggestion = ifelse(is.na(psgc10) & !is.na(suggest_psgc10) & score >= 0.75,
+                               sprintf("%s (%.0f%% similar)", sug_label, 100 * score), NA_character_)) %>%
+    filter(!is.na(issue)) %>%
+    arrange(issue, desc(responses)) %>%
+    mutate(issue = sub("^[0-9] ", "", issue)) %>%
+    select(issue, typed_name = raw_name, lgu_type, province, responses, assigned, suggestion)
+
+  list(resp = resp, lgu_index = lgu_index, crosswalk = crosswalk, review = review,
        n_unresolved = sum(is.na(resp$psgc10)),
        overrides_source = ov$source,
        loaded_at = Sys.time(),
